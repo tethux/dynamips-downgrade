@@ -1,6 +1,7 @@
 module;
 #include <array>
 #include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <span>
@@ -12,7 +13,9 @@ import jit.memory;
 export namespace dynamips::devices {
 enum class bridge_model : std::uint16_t {
   dec21050 = 0x0001,
-  dec21150 = 0x0023
+  dec21052 = 0x0021,
+  dec21150 = 0x0023,
+  dec21152 = 0x0024
 };
 
 struct pci_bridge_definition {
@@ -22,11 +25,26 @@ struct pci_bridge_definition {
 };
 enum class bridge_error { capacity, invalid_definition, duplicate_device };
 
+struct pci_function {
+  std::uint8_t root, bus, device, function;
+  void *context;
+  fn (*read)(void *, std::uint8_t) noexcept -> std::uint32_t;
+  fn (*write)(void *, std::uint8_t, std::uint32_t) noexcept -> void;
+};
+enum class pci_function_error {
+  capacity,
+  invalid_definition,
+  duplicate_device
+};
+
+enum class galileo_model { gt64010, gt64120 };
+
 // Startup registers and PCI configuration. DMA engines are not implemented.
 class gt64120 {
 public:
-  explicit gt64120(jit::memory::physical_address base) noexcept
-      : base_(base), endpoint_{this, read, write} {}
+  explicit gt64120(jit::memory::physical_address base,
+                   galileo_model model = galileo_model::gt64120) noexcept
+      : base_(base), model_(model), endpoint_{this, read, write} {}
 
   gt64120(const gt64120 &) = delete;
   fn operator=(const gt64120 &) -> gt64120 & = delete;
@@ -34,6 +52,7 @@ public:
     bridge_bus_ = {};
     pci_address_ = {};
     interrupt_mask_ = 0;
+    device_decode_ = {};
   }
 
   // Configure while stopped; borrowed definitions outlive the controller.
@@ -46,8 +65,16 @@ public:
       const let &value = definitions[i];
       if (value.root > 1 || value.device == 0 || value.device > 31 ||
           (value.model != bridge_model::dec21050 &&
-           value.model != bridge_model::dec21150))
+           value.model != bridge_model::dec21052 &&
+           value.model != bridge_model::dec21150 &&
+           value.model != bridge_model::dec21152))
         return std::unexpected(bridge_error::invalid_definition);
+      for (std::size_t j = 0; j < function_count_; j++) {
+        const let &function = functions_[j];
+        if (function.root == value.root && function.bus == 0 &&
+            function.device == value.device && function.function == 0)
+          return std::unexpected(bridge_error::duplicate_device);
+      }
       for (std::size_t j = 0; j < i; j++)
         if (definitions[j].root == value.root &&
             definitions[j].device == value.device)
@@ -55,6 +82,34 @@ public:
     }
     bridges_ = definitions;
     bridge_bus_ = {};
+    return {};
+  }
+
+  [[nodiscard]] fn
+  configure_functions(std::span<const pci_function> definitions) noexcept
+      -> std::expected<void, pci_function_error> {
+    if (definitions.size() > functions_.size())
+      return std::unexpected(pci_function_error::capacity);
+    for (std::size_t i = 0; i < definitions.size(); i++) {
+      const let &value = definitions[i];
+      if (value.root > 1 || value.device > 31 || value.function > 7 ||
+          !value.context || !value.read || !value.write ||
+          (value.bus == 0 && value.device == 0))
+        return std::unexpected(pci_function_error::invalid_definition);
+      for (const let &bridge : bridges_)
+        if (value.bus == 0 && value.function == 0 &&
+            value.root == bridge.root && value.device == bridge.device)
+          return std::unexpected(pci_function_error::duplicate_device);
+      for (std::size_t j = 0; j < i; j++) {
+        const let &other = definitions[j];
+        if (value.root == other.root && value.bus == other.bus &&
+            value.device == other.device && value.function == other.function)
+          return std::unexpected(pci_function_error::duplicate_device);
+      }
+    }
+    for (std::size_t i = 0; i < definitions.size(); i++)
+      functions_[i] = definitions[i];
+    function_count_ = definitions.size();
     return {};
   }
 
@@ -71,23 +126,34 @@ public:
 
 private:
   jit::memory::physical_address base_;
+  galileo_model model_;
   std::array<std::uint32_t, 2> pci_address_{};
   std::uint32_t interrupt_mask_ = 0;
+  std::array<std::uint32_t, 4> device_decode_{};
   std::span<const pci_bridge_definition> bridges_;
   std::array<std::uint32_t, 8> bridge_bus_{};
+  std::array<pci_function, 8> functions_{};
+  std::size_t function_count_ = 0;
   jit::memory::device endpoint_;
 
   fn pci_read(unsigned root) const noexcept -> std::uint32_t {
     const let address = pci_address_[root];
-    const let reg = address & 255;
+    const let reg = address & 0xfc;
+    for (std::size_t i = 0; i < function_count_; i++) {
+      const let &entry = functions_[i];
+      if (entry.root == root && entry.bus == ((address >> 16) & 255) &&
+          entry.device == ((address >> 11) & 31) &&
+          entry.function == ((address >> 8) & 7))
+        return entry.read(entry.context, static_cast<std::uint8_t>(reg));
+    }
     const let device = (address >> 11) & 31;
     if ((address & 0x00ff0700) != 0)
       return reg == 0 ? 0xffffffffu : 0;
     if (root == 0 && device == 0) {
       if (reg == 0)
-        return 0x462011ab;
+        return model_ == galileo_model::gt64010 ? 0x014611ab : 0x462011ab;
       if (reg == 8)
-        return 0x03008005;
+        return model_ == galileo_model::gt64010 ? 0 : 0x03008005;
       return 0;
     }
     for (std::size_t i = 0; i < bridges_.size(); i++) {
@@ -106,6 +172,16 @@ private:
   }
   fn pci_write(unsigned root, std::uint32_t value) noexcept -> void {
     const let address = pci_address_[root];
+    for (std::size_t i = 0; i < function_count_; i++) {
+      const let &entry = functions_[i];
+      if (entry.root == root && entry.bus == ((address >> 16) & 255) &&
+          entry.device == ((address >> 11) & 31) &&
+          entry.function == ((address >> 8) & 7)) {
+        entry.write(entry.context, static_cast<std::uint8_t>(address & 0xfc),
+                    value);
+        return;
+      }
+    }
     if ((address & 0x00ff07ff) != 0x18)
       return;
     const let device = (address >> 11) & 31;
@@ -116,12 +192,36 @@ private:
       }
   }
 
+  fn device_decode(std::uint64_t offset) noexcept -> std::uint32_t * {
+    if (model_ != galileo_model::gt64120)
+      return nullptr;
+    switch (offset) {
+    case 0x028: // Device chip-select 0–2 aggregate low/high decode.
+      return &device_decode_[0];
+    case 0x030:
+      return &device_decode_[1];
+    case 0x430: // Device chip-select 0 low/high decode.
+      return &device_decode_[2];
+    case 0x434:
+      return &device_decode_[3];
+    default:
+      return nullptr;
+    }
+  }
+
   static fn read(void *context, jit::memory::device_access access) noexcept
       -> std::expected<std::uint64_t, jit::memory::device_error> {
     if (access.size != jit::memory::access_size::word)
       return std::unexpected(jit::memory::device_error::unsupported_size);
     let &self = *static_cast<gt64120 *>(context);
-    switch (access.address.value - self.base_.value) {
+    const let offset = access.address.value - self.base_.value;
+    if (self.model_ == galileo_model::gt64010 &&
+        (offset == 0xcf0 || offset == 0xcf4))
+      return std::unexpected(jit::memory::device_error::bus);
+    if (let *decoded = self.device_decode(offset)) {
+      return *decoded;
+    }
+    switch (offset) {
     // Decode-window setup retains the legacy read-zero/write-ignore behavior.
     case 0x048:
     case 0x050:
@@ -171,7 +271,7 @@ private:
     case 0x418:
       return 0x7f;
     case 0x018:
-      return 0x100;
+      return self.model_ == galileo_model::gt64010 ? 0x80 : 0x100;
     case 0x404:
     case 0x414:
       return 0xff;
@@ -201,7 +301,15 @@ private:
     if (access.size != jit::memory::access_size::word)
       return std::unexpected(jit::memory::device_error::unsupported_size);
     let &self = *static_cast<gt64120 *>(context);
-    switch (access.address.value - self.base_.value) {
+    const let offset = access.address.value - self.base_.value;
+    if (self.model_ == galileo_model::gt64010 &&
+        (offset == 0xcf0 || offset == 0xcf4))
+      return std::unexpected(jit::memory::device_error::bus);
+    if (let *decoded = self.device_decode(offset)) {
+      *decoded = static_cast<std::uint32_t>(value);
+      return {};
+    }
+    switch (offset) {
     case 0x864:
       if (value != 0)
         return std::unexpected(jit::memory::device_error::bus);
