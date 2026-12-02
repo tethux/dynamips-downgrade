@@ -9,7 +9,12 @@ module;
 
 #include <cerrno>
 #include <cstdio>
+#include <cstring>
+#include <fcntl.h>
 #include <limits>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 export module host_memory;
 
@@ -19,6 +24,36 @@ struct free_bytes {
 };
 
 using owned_bytes = std::unique_ptr<unsigned char, free_bytes>;
+
+struct unmap_bytes {
+  std::size_t size = 0;
+  fn operator()(unsigned char *ptr) const noexcept -> void {
+    static_cast<void>(munmap(ptr, size));
+  }
+};
+
+using mapped_bytes = std::unique_ptr<unsigned char, unmap_bytes>;
+
+// Anonymous pages begin zeroed and are committed by the host on demand.
+fn map_zeroed(std::size_t size) noexcept
+    -> std::expected<mapped_bytes, std::error_code>;
+
+// Shared mapping of a state file, created with `fill` bytes when absent or
+// shorter than size. Writes reach the file; flush() makes them durable.
+struct mapped_file {
+  mapped_bytes bytes;
+  std::size_t size = 0;
+  fn data() const noexcept -> unsigned char * { return bytes.get(); }
+  fn flush() const noexcept -> std::error_code {
+    if (bytes && msync(bytes.get(), size, MS_SYNC) != 0)
+      return {errno, std::generic_category()};
+    return {};
+  }
+};
+
+fn map_file(const char *filename, std::size_t size,
+              unsigned char fill) noexcept
+    -> std::expected<mapped_file, std::error_code>;
 
 struct file_buffer {
   owned_bytes bytes;
@@ -82,6 +117,49 @@ fn read_file_bounded(const char *filename, std::size_t limit,
   if (std::fclose(input.release()) != 0)
     return failure(errno);
   return file_buffer{std::move(bytes), size};
+}
+
+fn map_zeroed(std::size_t size) noexcept
+    -> std::expected<mapped_bytes, std::error_code> {
+  if (!size)
+    return failure(EINVAL);
+  void *ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (ptr == MAP_FAILED)
+    return failure(errno);
+  return mapped_bytes{static_cast<unsigned char *>(ptr), unmap_bytes{size}};
+}
+
+fn map_file(const char *filename, std::size_t size,
+              unsigned char fill) noexcept
+    -> std::expected<mapped_file, std::error_code> {
+  if (!filename || !size ||
+      size > static_cast<std::size_t>(std::numeric_limits<off_t>::max()))
+    return failure(EINVAL);
+  const int descriptor = open(filename, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+  if (descriptor < 0)
+    return failure(errno);
+
+  struct closer {
+    int value;
+
+    ~closer() { static_cast<void>(close(value)); }
+  } const guard{descriptor};
+  struct stat status{};
+  if (fstat(descriptor, &status) != 0)
+    return failure(errno);
+  const let existing = static_cast<std::size_t>(status.st_size);
+  if (existing < size && ftruncate(descriptor, static_cast<off_t>(size)) != 0)
+    return failure(errno);
+  void *ptr =
+      mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, descriptor, 0);
+  if (ptr == MAP_FAILED)
+    return failure(errno);
+  mapped_file result{
+      mapped_bytes{static_cast<unsigned char *>(ptr), unmap_bytes{size}}, size};
+  if (existing < size)
+    std::memset(result.data() + existing, fill, size - existing);
+  return result;
 }
 
 fn allocate_aligned(std::size_t alignment, std::size_t size) noexcept

@@ -39,7 +39,7 @@ enum class opcode : std::uint8_t {
   syscall,
   memory_barrier,
   tlb_operation,
-  cache_index,
+  cache_maintenance,
   exception_return,
   constant,
   alias,
@@ -59,12 +59,17 @@ enum class opcode : std::uint8_t {
   shift_left64,
   shift_right64,
   shift_right_arithmetic64,
+  shift_left64_variable,
+  shift_right64_variable,
+  shift_right_arithmetic64_variable,
   sign_extend32,
   unsigned_less,
   signed_less,
   add_wrap,
   subtract_wrap,
   add_checked32,
+  subtract_checked32,
+  trap_equal,
   bit_and,
   bit_or,
   bit_xor,
@@ -96,26 +101,65 @@ enum class opcode : std::uint8_t {
   store64_left,
   store64_right,
   store64,
+  breakpoint,
 };
+
+// Only pure operations may cross a fault or observable state boundary.
+// Loads include possible MMIO; conservatively treat every other operation as
+// a barrier until its architectural effects are explicitly classified.
+constexpr fn is_pure(opcode op) noexcept -> bool {
+  switch (op) {
+  case opcode::alias:
+  case opcode::constant:
+  case opcode::shift_left64:
+  case opcode::shift_right64:
+  case opcode::shift_right_arithmetic64:
+  case opcode::shift_left64_variable:
+  case opcode::shift_right64_variable:
+  case opcode::shift_right_arithmetic64_variable:
+  case opcode::shift_right_arithmetic32:
+  case opcode::shift_left32_variable:
+  case opcode::shift_right32_variable:
+  case opcode::shift_right_arithmetic32_variable:
+  case opcode::shift_left32:
+  case opcode::shift_right32:
+  case opcode::sign_extend32:
+  case opcode::unsigned_less:
+  case opcode::signed_less:
+  case opcode::subtract_wrap:
+  case opcode::add_wrap:
+  case opcode::bit_and:
+  case opcode::bit_or:
+  case opcode::bit_xor:
+    return true;
+  default:
+    return false;
+  }
+}
 
 constexpr fn produces_value(opcode op) noexcept -> bool {
   return op != opcode::tlb_operation && op != opcode::memory_barrier &&
-         op != opcode::cache_index && op != opcode::multiply_unsigned32 &&
+         op != opcode::cache_maintenance && op != opcode::multiply_unsigned32 &&
          op != opcode::multiply32 && op != opcode::divide_signed32 &&
          op != opcode::divide_unsigned32 && op != opcode::exception_return &&
          op != opcode::write_hilo && op != opcode::syscall &&
-         op != opcode::write_cop1_64 && op != opcode::write_cop0_64 &&
-         op != opcode::write_cop0 && op != opcode::write_state &&
-         op != opcode::store16 && op != opcode::store8 &&
-         op != opcode::store64_left && op != opcode::store64_right &&
-         op != opcode::store32_left && op != opcode::store32_right &&
-         op != opcode::store32 && op != opcode::store64;
+         op != opcode::breakpoint && op != opcode::trap_equal &&
+         op != opcode::write_cop1_64 &&
+         op != opcode::write_cop0_64 && op != opcode::write_cop0 &&
+         op != opcode::write_state && op != opcode::store16 &&
+         op != opcode::store8 && op != opcode::store64_left &&
+         op != opcode::store64_right && op != opcode::store32_left &&
+         op != opcode::store32_right && op != opcode::store32 &&
+         op != opcode::store64;
 }
 
 enum class binary_kind : std::uint8_t {
   shift_left32_variable,
   shift_right32_variable,
   shift_right_arithmetic32_variable,
+  shift_left64_variable,
+  shift_right64_variable,
+  shift_right_arithmetic64_variable,
   unsigned_less,
   signed_less,
   add_wrap,
@@ -141,7 +185,34 @@ union payload {
   operands inputs;
 };
 
+// The R5000 secondary-page operation uses the same coherent-cache path as
+// indexed maintenance.
 enum class tlb_action : std::uint32_t { read, write_indexed, probe };
+
+constexpr fn cache_operation_name(std::uint32_t operation) noexcept
+    -> std::string_view {
+  switch (operation) {
+  case 0:
+    return "index.invalidate.i";
+  case 1:
+    return "index.writeback.invalidate.d";
+  case 11:
+    return "index.store.tag.s";
+  case 17:
+    return "hit.invalidate.d";
+  case 22:
+    return "page.invalidate.t";
+  case 23:
+    return "page.invalidate.s";
+  default:
+    return {};
+  }
+}
+
+constexpr fn supported_cache_operation(std::uint32_t operation) noexcept
+    -> bool {
+  return !cache_operation_name(operation).empty();
+}
 
 struct node {
   payload data;
@@ -169,12 +240,12 @@ struct node {
         {.immediate = 0}, source, {}, opcode::memory_barrier, width::bits64};
   }
 
-  static constexpr fn cache_index(std::uint32_t operation, value_id address,
+  static constexpr fn cache_maintenance(std::uint32_t operation, value_id address,
                                    std::uint32_t source) noexcept -> node {
     return {{.inputs = {address, {}}},
             source,
             {static_cast<std::uint16_t>(operation)},
-            opcode::cache_index,
+            opcode::cache_maintenance,
             width::bits64};
   }
 
@@ -185,6 +256,10 @@ struct node {
 
   static constexpr fn syscall(std::uint32_t source) noexcept -> node {
     return {{.immediate = 0}, source, {}, opcode::syscall, width::bits64};
+  }
+
+  static constexpr fn breakpoint(std::uint32_t source) noexcept -> node {
+    return {{.immediate = 0}, source, {}, opcode::breakpoint, width::bits64};
   }
 
   static constexpr fn constant(std::uint64_t bits, std::uint32_t source,
@@ -325,6 +400,26 @@ struct node {
             width::bits64};
   }
 
+  static constexpr fn subtract_checked32(value_id left, value_id right,
+                                          std::uint32_t source) noexcept
+      -> node {
+    return {{.inputs = {left, right}},
+            source,
+            {},
+            opcode::subtract_checked32,
+            width::bits64};
+  }
+
+  // Raises a trap exception when both operands are equal (TEQ, TEQI).
+  static constexpr fn trap_equal(value_id left, value_id right,
+                                  std::uint32_t source) noexcept -> node {
+    return {{.inputs = {left, right}},
+            source,
+            {},
+            opcode::trap_equal,
+            width::bits64};
+  }
+
   static constexpr fn binary(binary_kind kind, value_id left, value_id right,
                               std::uint32_t source,
                               width type = width::bits64) noexcept -> node {
@@ -334,6 +429,12 @@ struct node {
                        ? opcode::shift_right32_variable
                    : kind == binary_kind::shift_right_arithmetic32_variable
                        ? opcode::shift_right_arithmetic32_variable
+                   : kind == binary_kind::shift_left64_variable
+                       ? opcode::shift_left64_variable
+                   : kind == binary_kind::shift_right64_variable
+                       ? opcode::shift_right64_variable
+                   : kind == binary_kind::shift_right_arithmetic64_variable
+                       ? opcode::shift_right_arithmetic64_variable
                    : kind == binary_kind::unsigned_less ? opcode::unsigned_less
                    : kind == binary_kind::signed_less   ? opcode::signed_less
                    : kind == binary_kind::subtract_wrap ? opcode::subtract_wrap
@@ -787,17 +888,17 @@ private:
       if (current.type != width::bits64 || current.data.immediate > 2)
         return fail(error_code::invalid_operand);
       break;
-    case opcode::cache_index:
+    case opcode::cache_maintenance:
       if (current.type != width::bits64)
         return fail(error_code::invalid_type);
-      if ((current.slot.index > 1 && current.slot.index != 11 &&
-           current.slot.index != 22) ||
+      if (!supported_cache_operation(current.slot.index) ||
           !operand_valid(current.data.inputs.left))
         return fail(error_code::invalid_operand);
       break;
     case opcode::memory_barrier:
     case opcode::exception_return:
     case opcode::syscall:
+    case opcode::breakpoint:
       if (current.type != width::bits64)
         return fail(error_code::invalid_type);
       break;
@@ -838,7 +939,9 @@ private:
           current.slot.index != 6 && current.slot.index != 10 &&
           current.slot.index != 7 && current.slot.index != 8 &&
           current.slot.index != 14 && current.slot.index != 30 &&
-          current.slot.index != 28 && current.slot.index != 29)
+          current.slot.index != 28 && current.slot.index != 29 &&
+          current.slot.index != 4 && current.slot.index != 20 &&
+          current.slot.index != 22)
         return fail(error_code::invalid_slot);
       if (current.type != width::bits64)
         return fail(error_code::invalid_type);
@@ -889,6 +992,11 @@ private:
     case opcode::divide_signed32:
     case opcode::divide_unsigned32:
     case opcode::add_checked32:
+    case opcode::subtract_checked32:
+    case opcode::trap_equal:
+    case opcode::shift_left64_variable:
+    case opcode::shift_right64_variable:
+    case opcode::shift_right_arithmetic64_variable:
     case opcode::unsigned_less:
     case opcode::signed_less:
       if (current.type != width::bits64)
@@ -966,20 +1074,19 @@ private:
       case opcode::memory_barrier:
         out = std::format_to(out, "  fence memory");
         break;
-      case opcode::cache_index:
-        out =
-            std::format_to(out, "  cache.index.{} %v{}",
-                           current.slot.index == 0    ? "invalidate.i"
-                           : current.slot.index == 1  ? "writeback.invalidate.d"
-                           : current.slot.index == 11 ? "store.tag.s"
-                                                      : "page.invalidate.t",
-                           current.data.inputs.left.index);
+      case opcode::cache_maintenance:
+        out = std::format_to(out, "  cache.{} %v{}",
+                             cache_operation_name(current.slot.index),
+                             current.data.inputs.left.index);
         break;
       case opcode::exception_return:
         out = std::format_to(out, "  return.exception");
         break;
       case opcode::syscall:
         out = std::format_to(out, "  raise.syscall");
+        break;
+      case opcode::breakpoint:
+        out = std::format_to(out, "  raise.breakpoint");
         break;
       case opcode::constant:
         out = std::format_to(out, "  %v{} = const i{} {}", i, bits,
@@ -1144,9 +1251,27 @@ private:
             current.data.inputs.left.index, current.data.inputs.right.index);
         break;
       case opcode::add_checked32:
-        out = std::format_to(out, "  %v{} = add.i32.checked.sext %v{}, %v{}", i,
+      case opcode::subtract_checked32:
+        out = std::format_to(out, "  %v{} = {}.i32.checked.sext %v{}, %v{}", i,
+                             current.op == opcode::add_checked32 ? "add"
+                                                                 : "sub",
                              current.data.inputs.left.index,
                              current.data.inputs.right.index);
+        break;
+      case opcode::trap_equal:
+        out = std::format_to(out, "  raise.trap.eq %v{}, %v{}",
+                             current.data.inputs.left.index,
+                             current.data.inputs.right.index);
+        break;
+      case opcode::shift_left64_variable:
+      case opcode::shift_right64_variable:
+      case opcode::shift_right_arithmetic64_variable:
+        out = std::format_to(
+            out, "  %v{} = {} i64 %v{}, %v{}", i,
+            current.op == opcode::shift_left64_variable    ? "shl"
+            : current.op == opcode::shift_right64_variable ? "lshr"
+                                                           : "ashr",
+            current.data.inputs.left.index, current.data.inputs.right.index);
         break;
       case opcode::subtract_wrap:
       case opcode::add_wrap:
@@ -1317,6 +1442,25 @@ private:
         current = node::constant(static_cast<std::uint64_t>(std::int64_t{
                                      std::bit_cast<std::int32_t>(word)}),
                                  current.source_index);
+        folded++;
+      }
+      continue;
+    }
+    if (current.op == opcode::shift_left64_variable ||
+        current.op == opcode::shift_right64_variable ||
+        current.op == opcode::shift_right_arithmetic64_variable) {
+      const let &input = value.nodes()[current.data.inputs.left.index];
+      const let &count = value.nodes()[current.data.inputs.right.index];
+      if (input.op == opcode::constant && count.op == opcode::constant) {
+        const let bits = input.data.immediate;
+        const let amount = count.data.immediate & 63;
+        current = node::constant(
+            current.op == opcode::shift_left64_variable ? bits << amount
+            : current.op == opcode::shift_right64_variable
+                ? bits >> amount
+                : std::bit_cast<std::uint64_t>(
+                      std::bit_cast<std::int64_t>(bits) >> amount),
+            current.source_index);
         folded++;
       }
       continue;

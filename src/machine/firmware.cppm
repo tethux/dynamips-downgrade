@@ -5,6 +5,7 @@ module;
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <memory>
 #include <span>
@@ -21,6 +22,15 @@ module;
 export module machine.firmware;
 
 import host_memory;
+
+namespace {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wc23-extensions"
+constexpr unsigned char builtin_rom[] = {
+#embed "../../stable/mips64_microcode"
+};
+#pragma clang diagnostic pop
+} // namespace
 
 export namespace dynamips::firmware {
 enum class error_code {
@@ -93,11 +103,34 @@ public:
     return {sections_.data(), count_};
   }
 
-  [[nodiscard]] static fn read(const char *path) noexcept
+  // IOS uses the ELF machine field for its chassis family, even when
+  // that value overlaps an architecture ID assigned by the ELF standard.
+  [[nodiscard]] static fn read(const char *path,
+                              std::uint16_t ios_machine_id = 0x19) noexcept
       -> std::expected<image, error> {
     let loaded = read_source(path);
     if (!loaded)
       return std::unexpected(loaded.error());
+    return parse(std::move(*loaded), ios_machine_id);
+  }
+
+  // Copies an in-memory ELF, such as firmware built into the library.
+  [[nodiscard]] static fn read(std::span<const std::byte> contents) noexcept
+      -> std::expected<image, error> {
+    if (contents.size() > max_file_size)
+      return std::unexpected(error{error_code::too_large});
+    let allocated = host::allocate_aligned(alignof(std::max_align_t),
+                                           std::max<std::size_t>(contents.size(), 1));
+    if (!allocated)
+      return std::unexpected(error{error_code::host, 0, allocated.error()});
+    std::memcpy(allocated->get(), contents.data(), contents.size());
+    return parse(host::file_buffer{std::move(*allocated), contents.size()}, 0x19);
+  }
+
+private:
+  [[nodiscard]] static fn parse(host::file_buffer loaded,
+                                 std::uint16_t ios_machine_id) noexcept
+      -> std::expected<image, error> {
     if (elf_version(EV_CURRENT) == EV_NONE)
       return std::unexpected(error{error_code::invalid_elf});
 
@@ -106,7 +139,7 @@ public:
     };
 
     image result;
-    result.file_ = std::move(*loaded);
+    result.file_ = std::move(loaded);
     std::unique_ptr<Elf, end_elf> elf{elf_memory(
         reinterpret_cast<char *>(result.file_.bytes.get()), result.file_.size)};
     GElf_Ehdr header{};
@@ -115,7 +148,7 @@ public:
     if (header.e_ident[EI_CLASS] != ELFCLASS32 ||
         header.e_ident[EI_DATA] != ELFDATA2MSB || header.e_type != ET_EXEC ||
         header.e_version != EV_CURRENT ||
-        (header.e_machine != EM_MIPS && header.e_machine != 0x19))
+        (header.e_machine != EM_MIPS && header.e_machine != ios_machine_id))
       return std::unexpected(error{error_code::unsupported_format});
     result.machine_id_ = header.e_machine;
     result.entry_ = canonical(static_cast<std::uint32_t>(header.e_entry));
@@ -173,7 +206,6 @@ public:
     return result;
   }
 
-private:
   static fn suffix(std::string_view name, std::string_view ending) noexcept
       -> bool {
     if (name.size() < ending.size())
@@ -290,4 +322,8 @@ private:
   std::uint64_t entry_ = 0;
   std::uint16_t machine_id_ = 0;
 };
+fn read_boot_rom(const char *path) noexcept -> std::expected<image, error> {
+  return path ? image::read(path)
+              : image::read(std::as_bytes(std::span{builtin_rom}));
+}
 } // namespace dynamips::firmware
