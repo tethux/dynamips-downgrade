@@ -23,14 +23,10 @@ export module machine.firmware;
 
 import host_memory;
 
-namespace {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wc23-extensions"
-constexpr unsigned char builtin_rom[] = {
-#embed "../../stable/mips64_microcode"
-};
-#pragma clang diagnostic pop
-} // namespace
+namespace dynamips::firmware {
+// Defined in builtin_rom.cpp: Clang 19 drops #embed data across module BMIs.
+fn builtin_rom() noexcept -> std::span<const std::byte>;
+} // namespace dynamips::firmware
 
 export namespace dynamips::firmware {
 enum class error_code {
@@ -324,6 +320,6 @@ private:
 };
 fn read_boot_rom(const char *path) noexcept -> std::expected<image, error> {
   return path ? image::read(path)
-              : image::read(std::as_bytes(std::span{builtin_rom}));
+              : image::read(builtin_rom());
 }
 } // namespace dynamips::firmware
