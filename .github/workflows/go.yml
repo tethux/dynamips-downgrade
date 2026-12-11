@@ -13,6 +13,7 @@ jobs:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     env:
       DYNAMIPS_BUILD_JOBS: 4
+      MISE_ENV: ci
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Install binding link dependencies

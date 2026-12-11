@@ -39,6 +39,8 @@ xmake build -r -j "$jobs" -y \
     dynamips-downgrade terminal-console-test jit-playground
 
 if [[ "$command" == clangd || "$command" == tidy ]]; then
+    # compile_commands needs scanned modules for every module consumer.
+    xmake build -j "$jobs" -y memory-bench embedding-test runtime-test
     stage=$(mktemp -d "$PWD/build/ci-compiledb.XXXXXX")
     trap 'rm -rf "$stage"' EXIT
     xmake project -k compile_commands --lsp=clangd "$stage"
